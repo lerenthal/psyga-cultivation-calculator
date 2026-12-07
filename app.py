@@ -189,6 +189,12 @@ def _configure_sqlite(dbapi_connection, connection_record):
                      the batch_logs.user_id reference is not enforced.
     * busy_timeout - wait instead of failing immediately when another
                      process holds the write lock.
+    * recursive_triggers - SQLite's INSERT OR REPLACE performs an internal
+                     delete-then-insert, and the implicit delete only fires
+                     the DELETE triggers when this pragma is ON. Without it,
+                     "INSERT OR REPLACE INTO batch_logs VALUES(...)" silently
+                     rewrites a signed ledger row in place - the append-only
+                     guarantee is one statement away from being void.
     """
     if not isinstance(dbapi_connection, sqlite3.Connection):
         return
@@ -197,6 +203,7 @@ def _configure_sqlite(dbapi_connection, connection_record):
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.execute("PRAGMA busy_timeout=5000")
         cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA recursive_triggers=ON")
     except sqlite3.Error:
         pass  # e.g. in-memory databases do not support WAL
     finally:
@@ -348,13 +355,76 @@ def _install_immutability_triggers():
             deletion of audit records is not permitted.');
         END
         """,
+        # The unique constraint on doc_number is the last line of defence
+        # against a document number being re-used, but INSERT OR REPLACE
+        # satisfies it by deleting the old row first. With
+        # recursive_triggers=ON that delete fires the guard above, but a
+        # BEFORE INSERT guard makes the rule explicit and holds even for a
+        # connection that did not set the pragma.
+        """
+        CREATE TRIGGER IF NOT EXISTS batch_logs_block_duplicate
+        BEFORE INSERT ON batch_logs
+        WHEN EXISTS (
+            SELECT 1 FROM batch_logs WHERE doc_number = NEW.doc_number
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'batch_logs rows are immutable under GMP:
+            a document number may be issued once and never reused.');
+        END
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS config_changes_block_duplicate
+        BEFORE INSERT ON config_changes
+        WHEN EXISTS (
+            SELECT 1 FROM config_changes WHERE id = NEW.id
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'config_changes rows are immutable under GMP:
+            a configuration change may be recorded once and never reused.');
+        END
+        """,
     ]
     for ddl in triggers:
         try:
             db.session.execute(text(ddl))
             db.session.commit()
-        except Exception:
-            db.session.rollback()  # trigger already present
+        except Exception as exc:
+            db.session.rollback()
+            # "CREATE TRIGGER IF NOT EXISTS" cannot fail because the
+            # trigger already exists, so anything raised here is a real
+            # error (a disk fault, a read-only file, a syntax problem).
+            # Swallowing it would bring the app up with the GMP control
+            # silently absent, which is worse than not starting at all.
+            raise RuntimeError(
+                "Could not install the GMP immutability triggers: "
+                f"{exc}. The ledger would not be append-only, so the "
+                "application refuses to start."
+            ) from exc
+
+    # Verify the controls are actually in place rather than trusting the
+    # DDL. A control that fails open, silently, is worse than one that
+    # fails loudly.
+    expected = {
+        "batch_logs_block_update",
+        "batch_logs_block_delete",
+        "batch_logs_block_duplicate",
+        "config_changes_block_update",
+        "config_changes_block_delete",
+        "config_changes_block_duplicate",
+    }
+    present = {
+        row[0]
+        for row in db.session.execute(
+            text("SELECT name FROM sqlite_master WHERE type='trigger'")
+        )
+    }
+    missing = expected - present
+    if missing:
+        raise RuntimeError(
+            "The GMP immutability triggers are missing from the database: "
+            f"{', '.join(sorted(missing))}. The application refuses to "
+            "start rather than run without the append-only control."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -531,8 +601,16 @@ def _seed_default_admin():
 # Backward compatibility: sections that existed in V1 keep working if
 # a V2.0-only section is absent (sensible defaults are used), so a
 # V1 config.yaml can be dropped in without modification.
-_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "config.yaml")
+# Where the live configuration lives. By default it sits next to this
+# file, which is what a plain `python app.py` checkout expects.
+#
+# PSYGA_CONFIG_PATH moves it elsewhere -- which is what a container
+# deployment needs: the config is edited at runtime by the admin
+# Settings screen, so it has to be a bind-mounted file on the host, not
+# a layer inside the image. Unset (the normal case) the behaviour is
+# exactly what it always was.
+_CONFIG_PATH = os.environ.get("PSYGA_CONFIG_PATH") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "config.yaml")
 
 # Defaults matching the V1 hardcoded values.
 _DEFAULT_SOLVENT_TYPES = ["100%", "90%", "75%"]
@@ -736,6 +814,23 @@ def _save_config_text(text, username, user_id):
         ) as dst:
             dst.write(src.read())
 
+    # The audit row is written and COMMITTED BEFORE the file is replaced.
+    # The order matters: if the file is written first and the commit
+    # then fails, the controlled parameter has changed on disk with no
+    # ledger row recording it -- an uncontrolled change to a controlled
+    # parameter, with no audit trail, exactly when the database is least
+    # healthy. Writing the row first means a failed commit leaves the
+    # file untouched.
+    db.session.add(
+        ConfigChange(
+            user_id=user_id,
+            username=username,
+            backup_file=backup_name or None,
+            config_text=text,
+        )
+    )
+    db.session.commit()
+
     # Atomic replace: write a temp file in the same directory, then
     # rename over the old one, so a crash cannot leave a half-written
     # config behind.
@@ -749,17 +844,15 @@ def _save_config_text(text, username, user_id):
     except BaseException:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
-        raise
-
-    db.session.add(
-        ConfigChange(
-            user_id=user_id,
-            username=username,
-            backup_file=backup_name or None,
-            config_text=text,
+        # The audit row now records a change that did not reach the file.
+        # Say so in the log rather than leaving a misleading entry.
+        print(
+            "[config] AUDIT WARNING: the configuration change was recorded "
+            "but the file could not be replaced. The live config is "
+            "unchanged; see the configuration history.",
+            flush=True,
         )
-    )
-    db.session.commit()
+        raise
     return backup_name
 
 
@@ -778,12 +871,25 @@ def generate_sequence_number(prefix):
     today_prefix = f"{prefix}-{today}-"
 
     with _sequence_lock:
-        count = (
-            db.session.query(BatchLog)
+        # The next number comes from the HIGHEST number issued today, not
+        # from how many rows exist. A count is wrong the moment the
+        # sequence has a gap -- a skipped number, a restored backup, a
+        # deleted row -- and then count+1 re-issues a number that is
+        # already taken, which the UNIQUE constraint rejects and the
+        # operator sees as a failed document for the rest of the day.
+        highest = (
+            db.session.query(db.func.max(BatchLog.doc_number))
             .filter(BatchLog.doc_number.like(f"{today_prefix}%"))
-            .count()
+            .scalar()
         )
-        return f"{today_prefix}{count + 1:03d}"
+        if highest:
+            try:
+                last = int(str(highest).rsplit("-", 1)[-1])
+            except (TypeError, ValueError):
+                last = 0
+        else:
+            last = 0
+        return f"{today_prefix}{last + 1:03d}"
 
 
 def sop_doc_number(prefix, wp_doc_number):
@@ -1542,8 +1648,23 @@ def calculate_extraction(config, form):
 # ---------------------------------------------------------------------------
 # Persistence helper
 # ---------------------------------------------------------------------------
+def _raw_material_doc_numbers(wp_doc_number):
+    """
+    The three raw-material SOP numbers derived from a WP master number.
+
+    Kept as one function so the values stored in the ledger payload and
+    the values shown on the freshly-issued page are derived the same way
+    from the same number.
+    """
+    return {
+        "spawn_doc_number": sop_doc_number("SP", wp_doc_number),
+        "substrate_doc_number": sop_doc_number("SUB", wp_doc_number),
+        "media_doc_number": sop_doc_number("MED", wp_doc_number),
+    }
+
+
 def _persist_batch(batch_type, prefix, strain, lot_number, result, form_data,
-                   doc_number=None):
+                   doc_number=None, payload_extra=None):
     """
     Allocate a doc number (or use the supplied one), write the ledger
     row, return the doc number.
@@ -1558,19 +1679,26 @@ def _persist_batch(batch_type, prefix, strain, lot_number, result, form_data,
     calculator version that produced it.
 
     The sequence number is allocated inside the insert loop: if another
-    process claimed the same number in the meantime, the UNIQUE constraint
+    request claimed the same number in the meantime, the UNIQUE constraint
     rejects the insert and the next candidate is tried. That closes the
     race that the in-process lock alone cannot cover.
+
+    `payload_extra` is an optional callable taking the candidate doc
+    number and returning extra payload fields for it. It is applied with
+    the candidate that is actually being inserted, so a retry that lands
+    on a different number stores fields that match the row they sit in
+    rather than the number that lost the race.
     """
     from sqlalchemy.exc import IntegrityError
-
-    payload = dict(result)
-    payload.setdefault("schema_version", CALCULATOR_VERSION)
 
     attempts = 5
     last_error = None
     for _ in range(attempts):
         candidate = doc_number or generate_sequence_number(prefix)
+        payload = dict(result)
+        payload.setdefault("schema_version", CALCULATOR_VERSION)
+        if payload_extra is not None:
+            payload.update(payload_extra(candidate))
         entry = BatchLog(
             doc_number=candidate,
             batch_type=batch_type,
@@ -1636,22 +1764,22 @@ def register_routes(app):
         if request.method == "POST":
             try:
                 result = calculate_cultivation(config, request.form)
-                # V4.0: allocate the WP number first so the raw-material
-                # SOP forms (SP/SUB/MED-YYYY-NNN) can be derived from it
-                # and stored in the ledger payload.
-                doc_number = generate_sequence_number("WP")
-                result["spawn_doc_number"] = sop_doc_number("SP", doc_number)
-                result["substrate_doc_number"] = sop_doc_number("SUB", doc_number)
-                result["media_doc_number"] = sop_doc_number("MED", doc_number)
-                _persist_batch(
+                # The WP number is allocated INSIDE the insert loop, so a
+                # concurrent request that claims the same number first
+                # makes this one retry with the next candidate. The raw
+                # material SOP numbers (SP/SUB/MED) are derived from the
+                # number that is actually stored, so the payload and the
+                # printed document always agree.
+                doc_number = _persist_batch(
                     batch_type="cultivation",
                     prefix="WP",
                     strain=result.get("strain"),
                     lot_number=result.get("cult_lot"),
                     result=result,
                     form_data=request.form,
-                    doc_number=doc_number,
+                    payload_extra=_raw_material_doc_numbers,
                 )
+                result.update(_raw_material_doc_numbers(doc_number))
                 result["timestamp"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 result["doc_number"] = doc_number
             except (ValueError, KeyError) as exc:

@@ -9,8 +9,16 @@ Everything the panel knows about a managed application is described by an
 from __future__ import annotations
 
 import dataclasses
+import re
 from dataclasses import dataclass, field
 from typing import Any
+
+
+# A service name becomes a unit-file NAME and a bare ARGUMENT to
+# systemctl, so it is restricted to characters that are safe in both
+# places. Anything else - a path separator, a dot-dot, a leading dash -
+# is rejected rather than sanitised.
+SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 # Service scopes.
@@ -75,6 +83,48 @@ class AppSpec:
             )
         if not self.service_name:
             self.service_name = self.name
+
+        # The registry is writable over HTTP, and several of these fields
+        # are interpolated into a systemd unit file or a Windows startup
+        # script. A newline in one of them is a line break in that file,
+        # which is how an extra ExecStart= / ExecStartPre= directive gets
+        # planted. Reject them at the boundary rather than escaping them
+        # at each interpolation site.
+        for field in ("description", "working_dir", "notes"):
+            value = getattr(self, field, "") or ""
+            if "\n" in str(value) or "\r" in str(value):
+                raise ValueError(
+                    f"AppSpec.{field} must not contain a newline"
+                )
+        for key, value in self.env.items():
+            if "\n" in key or "\r" in key or "\n" in value or "\r" in value:
+                raise ValueError(
+                    "AppSpec.env keys and values must not contain a newline"
+                )
+        for element in self.start_command:
+            if "\n" in element or "\r" in element:
+                raise ValueError(
+                    "AppSpec.start_command elements must not contain a newline"
+                )
+
+        # service_name becomes a FILENAME (a unit file written under the
+        # systemd directory) and a bare ARGUMENT to systemctl. A path
+        # separator or a dot-dot in it escapes the intended directory;
+        # a leading dash makes systemctl read it as an option. Neither
+        # is a legitimate service name.
+        if not SERVICE_NAME_RE.match(str(self.service_name)):
+            raise ValueError(
+                "AppSpec.service_name may only contain letters, digits, "
+                "'.', '_' and '-' (got "
+                f"{self.service_name!r})"
+            )
+        if str(self.service_name).startswith((".", "-")):
+            # systemctl would read a leading dash as an option, and a
+            # leading dot is a hidden file rather than a unit name.
+            raise ValueError(
+                "AppSpec.service_name must not start with '.' or '-' (got "
+                f"{self.service_name!r})"
+            )
 
     @property
     def unit_name(self) -> str:

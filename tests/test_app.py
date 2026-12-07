@@ -27,6 +27,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app import (  # noqa: E402
     BatchLog,
     User,
+    _persist_batch,
+    _raw_material_doc_numbers,
     app,
     calculate_cultivation,
     calculate_extraction,
@@ -713,6 +715,78 @@ class TestSequenceGeneration:
         with test_app.app_context():
             today = datetime.now(timezone.utc).strftime("%Y%m%d")
             assert generate_sequence_number("CP") == f"CP-{today}-001"
+
+    def test_concurrent_allocations_get_distinct_numbers(self, test_app):
+        """
+        Two requests that allocate at the same time must not claim the
+        same document number.
+
+        The cultivation route allocates the number inside the insert
+        loop, so the loser of a race retries with the next candidate
+        instead of failing the request.
+        """
+        import threading
+
+        with test_app.app_context():
+            tech = db.session.query(User).filter_by(username="tech1").first()
+            numbers = []
+            errors = []
+            barrier = threading.Barrier(4)
+
+            def allocate():
+                # _persist_batch stamps the row with current_user, so each
+                # thread needs its own request context with a session.
+                try:
+                    with test_app.test_request_context("/"):
+                        login_user(tech)
+                        barrier.wait()
+                        numbers.append(
+                            _persist_batch(
+                                batch_type="cultivation",
+                                prefix="WP",
+                                strain="x",
+                                lot_number="y",
+                                result={"strain": "x"},
+                                form_data={"strain": "x"},
+                            )
+                        )
+                except Exception as exc:  # noqa: BLE001 - the point is that it must not happen
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=allocate) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            assert errors == [], f"allocation raised: {errors}"
+            assert len(numbers) == 4
+            assert len(set(numbers)) == 4, f"duplicate numbers: {numbers}"
+
+    def test_stored_payload_numbers_match_their_row(self, test_app):
+        """
+        The raw-material SOP numbers stored in the payload must be the
+        ones derived from the document number actually stored in the
+        same row -- not from a number that lost an allocation race.
+        """
+        with test_app.test_request_context("/"):
+            tech = db.session.query(User).filter_by(username="tech1").first()
+            login_user(tech)
+            doc = _persist_batch(
+                batch_type="cultivation",
+                prefix="WP",
+                strain="x",
+                lot_number="y",
+                result={"strain": "x"},
+                form_data={"strain": "x"},
+                payload_extra=_raw_material_doc_numbers,
+            )
+            row = db.session.query(BatchLog).filter_by(doc_number=doc).first()
+            payload = row.to_payload()
+            expected = _raw_material_doc_numbers(row.doc_number)
+            assert payload["spawn_doc_number"] == expected["spawn_doc_number"]
+            assert payload["substrate_doc_number"] == expected["substrate_doc_number"]
+            assert payload["media_doc_number"] == expected["media_doc_number"]
 
 
 # ---------------------------------------------------------------------------
@@ -2466,6 +2540,114 @@ class TestLedgerImmutability:
                     db.session.execute(text("delete from config_changes"))
             db.session.rollback()
             assert db.session.query(ConfigChange).count() == 1
+
+    def test_insert_or_replace_cannot_rewrite_a_row(self, client, test_app):
+        """
+        INSERT OR REPLACE satisfies the UNIQUE constraint on doc_number by
+        deleting the old row first. That implicit delete only fires the
+        DELETE trigger when PRAGMA recursive_triggers is ON, so without
+        the pragma a signed ledger row can be silently rewritten in
+        place by any tool attached to the database file.
+        """
+        row = self._make_row(client, test_app)
+        doc_number = row.doc_number
+        with test_app.app_context():
+            from sqlalchemy import text
+            from sqlalchemy.exc import DatabaseError
+            with pytest.raises((DatabaseError, RuntimeError)):
+                with db.session.begin():
+                    db.session.execute(
+                        text(
+                            "insert or replace into batch_logs "
+                            "(doc_number, batch_type, user_id, strain, "
+                            "lot_number, payload_data) values "
+                            "(:doc, 'cultivation', 1, 'tampered', 'l', '{}')"
+                        ),
+                        {"doc": doc_number},
+                    )
+            db.session.rollback()
+            survivor = (
+                db.session.query(BatchLog)
+                .filter_by(doc_number=doc_number)
+                .first()
+            )
+            assert survivor is not None
+            assert survivor.strain != "tampered"
+
+    def test_recursive_triggers_pragma_is_on(self, test_app):
+        """The pragma that closes the REPLACE hole must be set."""
+        with test_app.app_context():
+            from sqlalchemy import text
+            value = db.session.execute(
+                text("PRAGMA recursive_triggers")
+            ).scalar()
+            assert value == 1
+
+    def test_all_immutability_triggers_are_installed(self, test_app):
+        """
+        The controls must be present in the database. Installation used to
+        swallow every error, so the app could come up with no triggers at
+        all and no indication that the append-only guarantee was gone.
+        """
+        with test_app.app_context():
+            from sqlalchemy import text
+            present = {
+                row[0]
+                for row in db.session.execute(
+                    text("SELECT name FROM sqlite_master WHERE type='trigger'")
+                )
+            }
+            assert {
+                "batch_logs_block_update",
+                "batch_logs_block_delete",
+                "batch_logs_block_duplicate",
+                "config_changes_block_update",
+                "config_changes_block_delete",
+                "config_changes_block_duplicate",
+            } <= present
+
+    def test_document_number_is_not_reissued_after_a_gap(self, test_app):
+        """
+        The next number comes from the highest number issued, not from how
+        many rows exist. A gap in the sequence (a skipped number, a
+        restored backup) used to make count+1 re-issue a number that was
+        already taken, which failed the insert and wedged issuance for
+        the rest of the day.
+        """
+        with test_app.app_context():
+            from datetime import datetime, timezone
+            today = datetime.now(timezone.utc).strftime("%Y%m%d")
+            tech = db.session.query(User).filter_by(username="tech1").first()
+            for suffix in ("001", "002", "004"):
+                db.session.add(BatchLog(
+                    doc_number=f"WP-{today}-{suffix}",
+                    batch_type="cultivation",
+                    user_id=tech.id,
+                    strain="x", lot_number="y",
+                    payload_data="{}",
+                ))
+            db.session.commit()
+            assert generate_sequence_number("WP") == f"WP-{today}-005"
+
+    def test_a_document_number_cannot_be_reused(self, client, test_app):
+        """A number that has been issued may never be issued again."""
+        row = self._make_row(client, test_app)
+        with test_app.app_context():
+            from sqlalchemy import text
+            from sqlalchemy.exc import DatabaseError
+            tech = db.session.query(User).filter_by(username="tech1").first()
+            with pytest.raises((DatabaseError, RuntimeError)):
+                db.session.execute(
+                    text(
+                        "insert into batch_logs "
+                        "(doc_number, batch_type, user_id, strain, "
+                        "lot_number, payload_data) values "
+                        "(:doc, 'cultivation', :uid, 'x', 'l', '{}')"
+                    ),
+                    {"doc": row.doc_number, "uid": tech.id},
+                )
+                db.session.commit()
+            db.session.rollback()
 
 
 class TestRuntimeHardening:

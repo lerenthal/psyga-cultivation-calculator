@@ -4,6 +4,7 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 .venv/
+.venv-test/
 instance/
 config_backups/
 .coverage
@@ -19,3 +20,12 @@ app.log
 .vscode/
 # locally rendered sample documents
 issued_*.html
+
+# Deployment runtime state (docker-compose bind mounts). The pristine
+# configuration stays in the repository as config.yaml; the live copy and
+# the ledger live on the host.
+deploy/config/
+deploy/data/
+deploy/backups/
+# The live deployment secrets. The template is committed.
+deploy/.env

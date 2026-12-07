@@ -1,0 +1,41 @@
+# Files / directories that must NOT enter the image. The image carries the
+# application code and the pristine default configuration; everything that
+# changes at runtime arrives as a bind mount from the host.
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+.venv-test/
+.pytest_cache/
+*.egg-info/
+
+# Runtime state -- lives on the host via bind mount
+deploy/data/
+deploy/backups/
+
+# Live configuration and its backups -- the host copy is the live one
+deploy/config/
+config_backups/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Git
+.git/
+.gitignore
+
+# IDE / OS noise
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+app.log

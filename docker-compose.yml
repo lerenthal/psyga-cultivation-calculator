@@ -1,0 +1,112 @@
+# =============================================================================
+# Production deployment: the PsygaBio Production System V6.0
+#
+# This is a SEPARATE Docker stack from the broker stack that already runs
+# on this host (mosquitto, influxdb, telegraf, grafana) and from the
+# psygabio-watchdog stack. It shares nothing with them but the host:
+#
+#   broker stack:  mosquitto  influxdb  telegraf  grafana
+#   watchdog:      psygabio-watchdog                     (port 5050)
+#   labelbench:    labelbench-app + labelbench-caddy     (ports 8443 / 8082)
+#   THIS stack:    psyga-calculator                       (port 5001)
+#
+# Why separate:
+#   * The GMP document ledger is a RECORD. It must not be restarted to
+#     deploy a code change to something else on the host.
+#   * The calculator is the thing most likely to need a quick fix, and it
+#     must be deployable on its own.
+#
+# DEPLOY
+#   git clone <this repo> ~/psyga-calculator
+#   cd ~/psyga-calculator
+#   cp deploy/.env.example deploy/.env     # then edit it
+#   chmod 600 deploy/.env
+#   HOST_UID=$(id -u) HOST_GID=$(id -g) ./deploy/ops.sh start
+#
+# OPERATE
+#   ./deploy/ops.sh status | logs | restart | rebuild | backup
+#
+# The app serves on port 5001 by default (the port the project itself
+# documents for a Linux/Ubuntu run).
+# =============================================================================
+
+name: psyga-calculator
+
+services:
+  calculator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: psyga-calculator:latest
+    container_name: psyga-calculator
+    restart: unless-stopped
+
+    # The container runs as the host user, so the bind-mounted ledger and
+    # configuration stay owned by the operator and are readable, backed
+    # up and editable with ordinary host tools.
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+
+    ports:
+      # host:container. 5001 is free on this host (22, 53, 80, 443, 1883,
+      # 3000, 3306, 5050, 8082, 8086, 8443, 33060 are taken) and it is
+      # the port the project documents for a Linux run.
+      - "${PSYGA_BIND:-0.0.0.0}:${PSYGA_PORT:-5001}:5000"
+
+    environment:
+      # Where the live configuration lives. It is a bind mount, so an
+      # administrator's edit through the Settings screen lands on the
+      # host and survives a container replacement.
+      PSYGA_CONFIG_PATH: /app/config/config.yaml
+      # Session signing key. Set in deploy/.env. If it is left empty the
+      # app generates one and persists it in the instance folder -- which
+      # works, but then everyone is logged out whenever that folder is
+      # replaced.
+      PSYGA_SECRET_KEY: ${PSYGA_SECRET_KEY:-}
+      # Password for the first administrator, used only when the users
+      # table is empty (first boot). The app writes it to
+      # instance/initial_admin_password.txt and prints it once.
+      PSYGA_ADMIN_PASSWORD: ${PSYGA_ADMIN_PASSWORD:-}
+      # Every timestamp in the ledger is local wall-clock time.
+      TZ: ${TZ:-Asia/Jerusalem}
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+
+    volumes:
+      # The controlled configuration. Read-write: the Settings screen
+      # edits config.yaml and writes versioned backups next to it. The
+      # pristine default from the repository is copied in on first boot
+      # only; an existing file is never overwritten.
+      - ./deploy/config:/app/config
+      # The GMP document ledger (psyga_gmp.db + its WAL sidecars), the
+      # session signing key and the first-admin password file. Bind
+      # mounts, not a named volume, so `docker compose down` cannot take
+      # the audit trail with it and the files are plain files in a path
+      # the operator can inspect.
+      - ./deploy/data:/app/instance
+      # Versioned configuration backups, written by the Settings screen.
+      - ./deploy/backups:/app/backups
+
+    # The app needs no privileges and no other access.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+    # Give the app a moment to create the ledger and seed the admin
+    # before the first check, and allow a slow first request through.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:5000/login"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+    # The app handles SIGTERM and closes the database, so a stop is a
+    # clean exit rather than a kill at the grace period.
+    stop_grace_period: 10s

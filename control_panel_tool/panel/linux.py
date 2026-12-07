@@ -119,8 +119,19 @@ class LinuxBackend(Backend):
     # -- introspection -----------------------------------------------------
     def _unit_path(self, app: AppSpec) -> str:
         if app.service_scope == SCOPE_SYSTEM:
-            return f"/etc/systemd/system/{app.unit_name}"
-        return os.path.expanduser(f"~/.config/systemd/user/{app.unit_name}")
+            base = "/etc/systemd/system"
+        else:
+            base = os.path.expanduser("~/.config/systemd/user")
+        path = os.path.normpath(os.path.join(base, app.unit_name))
+        # Defence in depth: the service name is validated when the app is
+        # loaded, but the path is also checked here so that a unit file
+        # can never be written outside the directory it belongs in, even
+        # if a future caller bypasses that validation.
+        if os.path.dirname(path) != os.path.normpath(base):
+            raise ValueError(
+                f"Refusing to write a unit file outside {base}: {path}"
+            )
+        return path
 
     def _show(self, app: AppSpec) -> dict[str, str]:
         result = _systemctl(
