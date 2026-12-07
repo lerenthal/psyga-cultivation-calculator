@@ -26,12 +26,19 @@ fi
 SERVICE=calculator
 CONTAINER=psyga-calculator
 
+# The secrets live in deploy/.env, not in the project root, so every
+# compose invocation is pointed at that file explicitly. Without
+# --env-file, compose resolves ${PSYGA_SECRET_KEY} from the shell and
+# finds nothing -- the container then starts with an empty secret and
+# generates its own admin password.
+ENV_FILE="$PROJECT_DIR/deploy/.env"
+COMPOSE_ENV=(--env-file "$ENV_FILE")
+
 # The container runs as the host user so the bind-mounted ledger stays
 # owned by the operator.
 export HOST_UID="${HOST_UID:-$(id -u)}"
 export HOST_GID="${HOST_GID:-$(id -g)}"
 
-ENV_FILE="deploy/.env"
 mkdir -p deploy/config deploy/data deploy/backups
 
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -48,7 +55,7 @@ ensure_env() {
 
 cmd_start() {
     ensure_env
-    "${COMPOSE[@]}" up -d --build
+    "${COMPOSE[@]}" "${COMPOSE_ENV[@]}" up -d --build
     echo
     echo "Waiting for the app to answer..."
     for i in $(seq 1 30); do
@@ -61,12 +68,12 @@ cmd_start() {
         sleep 2
     done
     echo "The app did not answer on port ${PSYGA_PORT:-5001} within 60s." >&2
-    "${COMPOSE[@]}" logs --tail=40 "$SERVICE" >&2
+    "${COMPOSE[@]}" "${COMPOSE_ENV[@]}" logs --tail=40 "$SERVICE" >&2
     return 1
 }
 
 cmd_stop() {
-    "${COMPOSE[@]}" stop
+    "${COMPOSE[@]}" "${COMPOSE_ENV[@]}" stop
     # Prove it is really gone: the port must refuse connections.
     code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 \
            "http://127.0.0.1:${PSYGA_PORT:-5001}/login" || echo 000)
@@ -81,20 +88,20 @@ cmd_rebuild() {
     # Application code is COPY'd into the image, so a plain restart can
     # keep serving the previous build. This is the command to run after
     # any source change.
-    "${COMPOSE[@]}" build --no-cache
-    "${COMPOSE[@]}" up -d --force-recreate
+    "${COMPOSE[@]}" "${COMPOSE_ENV[@]}" build --no-cache
+    "${COMPOSE[@]}" "${COMPOSE_ENV[@]}" up -d --force-recreate
 }
 
 cmd_logs() {
     if [ "${1:-}" = "follow" ]; then
-        "${COMPOSE[@]}" logs -f "$SERVICE"
+        "${COMPOSE[@]}" "${COMPOSE_ENV[@]}" logs -f "$SERVICE"
     else
-        "${COMPOSE[@]}" logs --tail=200 "$SERVICE"
+        "${COMPOSE[@]}" "${COMPOSE_ENV[@]}" logs --tail=200 "$SERVICE"
     fi
 }
 
 cmd_status() {
-    "${COMPOSE[@]}" ps
+    "${COMPOSE[@]}" "${COMPOSE_ENV[@]}" ps
     echo
     docker inspect "$CONTAINER" --format \
         'networks: {{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}
@@ -111,7 +118,7 @@ cmd_backup() {
     # -wal sidecar and a plain file copy can produce a database with no
     # tables in it. Use SQLite's own online backup API for a consistent
     # snapshot while the app keeps writing.
-    "${COMPOSE[@]}" exec -T "$SERVICE" python - "$stamp" <<'PY'
+    "${COMPOSE[@]}" "${COMPOSE_ENV[@]}" exec -T "$SERVICE" python - "$stamp" <<'PY'
 import sqlite3, sys, os
 stamp = sys.argv[1]
 src = sqlite3.connect("/app/instance/psyga_gmp.db")
@@ -121,8 +128,8 @@ with dst:
 dst.close(); src.close()
 print("snapshot written")
 PY
-    "${COMPOSE[@]}" cp "$SERVICE:/tmp/backup.db" "deploy/backups/psyga_gmp-$stamp.db"
-    "${COMPOSE[@]}" exec -T "$SERVICE" rm -f /tmp/backup.db
+    "${COMPOSE[@]}" "${COMPOSE_ENV[@]}" cp "$SERVICE:/tmp/backup.db" "deploy/backups/psyga_gmp-$stamp.db"
+    "${COMPOSE[@]}" "${COMPOSE_ENV[@]}" exec -T "$SERVICE" rm -f /tmp/backup.db
     # Verify what was written - a backup nobody opened is not a backup.
     python3 - deploy/backups/psyga_gmp-$stamp.db <<'PY'
 import sqlite3, sys
@@ -149,7 +156,7 @@ cmd_restore() {
     echo "This REPLACES the live ledger. Type 'restore' to confirm:"
     read -r answer
     [ "$answer" = "restore" ] || die "aborted"
-    "${COMPOSE[@]}" stop "$SERVICE"
+    "${COMPOSE[@]}" "${COMPOSE_ENV[@]}" stop "$SERVICE"
     # A stale WAL from the old database must not be replayed over the
     # restore.
     rm -f deploy/data/psyga_gmp.db-wal deploy/data/psyga_gmp.db-shm
@@ -159,10 +166,10 @@ cmd_restore() {
 
 cmd_validate() {
     ensure_env
-    "${COMPOSE[@]}" config -q && echo "compose config: OK"
+    "${COMPOSE[@]}" "${COMPOSE_ENV[@]}" config -q && echo "compose config: OK"
 }
 
-cmd_shell() { "${COMPOSE[@]}" exec "$SERVICE" /bin/bash; }
+cmd_shell() { "${COMPOSE[@]}" "${COMPOSE_ENV[@]}" exec "$SERVICE" /bin/bash; }
 
 cmd_help() {
     sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
