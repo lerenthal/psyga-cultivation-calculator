@@ -60,7 +60,7 @@ cmd_start() {
     echo "Waiting for the app to answer..."
     for i in $(seq 1 30); do
         code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 \
-               "http://127.0.0.1:${PSYGA_PORT:-5001}/login" || echo 000)
+               "http://127.0.0.1:${PSYGA_PORT:-5001}/login") || code="000"
         if [ "$code" = "200" ]; then
             echo "Up. Open http://$(hostname -I | awk '{print $1}'):${PSYGA_PORT:-5001}/login"
             return 0
@@ -75,8 +75,10 @@ cmd_start() {
 cmd_stop() {
     "${COMPOSE[@]}" "${COMPOSE_ENV[@]}" stop
     # Prove it is really gone: the port must refuse connections.
+    # curl prints 000 itself when it cannot connect, so the fallback must
+    # not add a second 000 - that produced a false warning.
     code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 \
-           "http://127.0.0.1:${PSYGA_PORT:-5001}/login" || echo 000)
+           "http://127.0.0.1:${PSYGA_PORT:-5001}/login") || code="000"
     [ "$code" = "000" ] && echo "Stopped - the port refuses connections." \
                         || echo "WARNING: something still answers on the port (HTTP $code)."
 }
